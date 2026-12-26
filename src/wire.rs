@@ -18,7 +18,6 @@ const T_ARRAY: u8 = 100;
 pub struct Writer(pub Vec<u8>);
 
 impl Writer {
-    #[cfg(test)]
     pub fn bool(&mut self, v: bool) -> &mut Self {
         self.0.extend([T_BOOL, v as u8]);
         self

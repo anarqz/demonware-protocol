@@ -1,4 +1,4 @@
-//! Players who flood the server with requests. The rule is the one of all Infinity's servers, after NobodyPlaysLonelyNow's:
+//! Players who flood the server with requests:
 //! every request a player makes, of every kind and over all its connections, takes from one bucket. One that has been
 //! empty for a while is a flood; a short burst is not. Everything here is forgotten when the server restarts.
 
@@ -49,8 +49,8 @@ impl std::str::FromStr for Mode {
 /// Whose requests are counted together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Who {
-    /// A signed-in player. Each guest on a computer has a bucket; a kick is for the whole account.
-    Player(u64),
+    /// A signed-in player, by its id and its account's. Each guest on an account has a bucket; a kick is for the whole account.
+    Player { id: u64, account: u64 },
     /// Before sign-in.
     Address(IpAddr),
     /// UDP. Its sender can be faked, so it never gets anyone kicked: what is too much is dropped.
@@ -61,7 +61,7 @@ impl Who {
     /// Who a timeout is for.
     fn whole(self) -> Self {
         match self {
-            Who::Player(id) => Who::Player(id & !7),
+            Who::Player { account, .. } => Who::Player { id: account, account },
             other => other,
         }
     }
@@ -231,7 +231,7 @@ impl Flood {
             return (refused(), line);
         }
         let shown = match who {
-            Who::Player(id) => format!("player {id:016x}, {}", shown()),
+            Who::Player { id, .. } => format!("player {id:016x}, {}", shown()),
             Who::Address(_) => format!("not signed in, {}", shown()),
             Who::Udp(_) => format!("udp, {}", shown()),
         };
@@ -281,13 +281,16 @@ impl Flood {
 mod tests {
     use super::*;
 
-    const A: Who = Who::Player(0x0812_3456_789a_bcd8);
+    const A: Who = alone(0x0812_3456_789a_bcd8);
+    const fn alone(id: u64) -> Who {
+        Who::Player { id, account: id }
+    }
 
     /// Requests at a steady rate: when the first line was written, the line, and the verdict with it.
     fn steady(f: &Flood, who: Who, per_second: f64, from: Instant, seconds: f64) -> Option<(f64, String, Verdict)> {
         (0..(per_second * seconds) as u32).find_map(|i| {
             let at = i as f64 / per_second;
-            let (v, line) = f.count_at(who, Kind::Task(21, 5), || "Tyrael".into(), from + Duration::from_secs_f64(at));
+            let (v, line) = f.count_at(who, Kind::Task(21, 5), || "Ana".into(), from + Duration::from_secs_f64(at));
             line.map(|l| (at, l, v))
         })
     }
@@ -299,10 +302,10 @@ mod tests {
         assert_eq!(steady(&f, A, 70.0, t, 1.0), None);
         assert_eq!(steady(&f, A, 17.0, after(1), 20.0), None);
         assert_eq!(steady(&f, A, 2.0, after(21), 3600.0), None);
-        assert_eq!(steady(&f, Who::Player(8), 10.0, t, 600.0), None);
+        assert_eq!(steady(&f, alone(8), 10.0, t, 600.0), None);
         // (400 at once is over the budget, and still only a burst)
-        assert_eq!(steady(&f, Who::Player(16), 400.0, t, 1.0), None);
-        assert_eq!(steady(&f, Who::Player(16), 2.0, after(1), 600.0), None);
+        assert_eq!(steady(&f, alone(16), 400.0, t, 1.0), None);
+        assert_eq!(steady(&f, alone(16), 2.0, after(1), 600.0), None);
     }
 
     #[test]
@@ -310,7 +313,7 @@ mod tests {
         let (f, t) = (Flood::new(Mode::Watch), Instant::now());
         let (at, line, v) = steady(&f, A, 15.0, t, 540.0).unwrap();
         assert!((85.0..100.0).contains(&at), "{at}");
-        assert!(line.starts_with("flooding (watch only): would kick: player 08123456789abcd8, Tyrael, 30 s, 45"), "{line}");
+        assert!(line.starts_with("flooding (watch only): would kick: player 08123456789abcd8, Ana, 30 s, 45"), "{line}");
         assert!(line.ends_with("busiest: task 21/5: 451") || line.contains("busiest: task 21/5: 45"), "{line}");
         assert_eq!(v, Verdict::Serve);
         let from = t + Duration::from_secs_f64(at + 0.1);
@@ -318,7 +321,7 @@ mod tests {
         assert!(f.sweep_at(from + Duration::from_secs(61)).is_empty());
         // The player left: nothing more is counted, and the end is still written.
         let end = f.sweep_at(from + Duration::from_secs(80));
-        assert!(end.len() == 1 && end[0].starts_with("flooding ended: player 08123456789abcd8, Tyrael, 90 s, "), "{end:?}");
+        assert!(end.len() == 1 && end[0].starts_with("flooding ended: player 08123456789abcd8, Ana, 90 s, "), "{end:?}");
         assert!(f.sweep_at(from + Duration::from_secs(200)).is_empty() && f.state.lock().unwrap().buckets.is_empty());
         let off = Flood::new(Mode::Off);
         assert_eq!(steady(&off, A, 100.0, t, 300.0), None);
@@ -334,7 +337,8 @@ mod tests {
             assert!(why.contains(wait), "{why}");
             t += Duration::from_secs_f64(at + 1.0);
             // (a guest of the account too, and no one else)
-            assert!(f.timed_out_at(Who::Player(0x0812_3456_789a_bcd9), t).is_some() && f.timed_out_at(Who::Player(8), t).is_none());
+            let guest = Who::Player { id: 0x0812_3456_789a_bcd9, account: 0x0812_3456_789a_bcd8 };
+            assert!(f.timed_out_at(guest, t).is_some() && f.timed_out_at(alone(8), t).is_none());
             assert!(matches!(f.count_at(A, Kind::Friends, String::new, t).0, Verdict::Refuse(_)));
             t += Duration::from_secs(if strike < 3 { minutes * 60 } else { 0 });
             if strike >= 3 {

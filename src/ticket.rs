@@ -7,16 +7,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const SIZE: usize = 128;
 /// In front, it tells the game that the ticket is not encrypted.
 const MAGIC: [u8; 4] = 0xEFBD_ADDEu32.to_le_bytes();
-pub const TITLE: u32 = 5745;
 const TTL: Duration = Duration::from_secs(12 * 3600);
 const MAX_LIVE: usize = 20_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Player {
-    /// The Infinity account's own ID; empty for a guest of it.
+    /// The account's id where the server program knows it from; empty for a guest of it.
     pub uid: String,
-    /// The account id the game has for itself: friends, parties and tickets all use it.
+    /// The number the game knows the player by: friends, parties and tickets all use it.
     pub id: u64,
+    /// The id of the account's owner: the player's own, but for guests who play on it beside them. When an account may no longer
+    /// play, neither may its guests.
+    pub account: u64,
     pub name: String,
 }
 
@@ -26,8 +28,11 @@ struct Live {
     until: Instant,
 }
 
-#[derive(Default)]
-pub struct Tickets(Mutex<HashMap<[u8; 16], Live>>);
+/// The tickets of one title.
+pub struct Tickets {
+    title: u32,
+    live: Mutex<HashMap<[u8; 16], Live>>,
+}
 
 fn key(t: &[u8; SIZE]) -> [u8; 16] {
     t[33..49].try_into().unwrap()
@@ -38,12 +43,21 @@ pub fn lobby_key(t: &[u8; SIZE]) -> &[u8] {
 }
 
 impl Tickets {
+    pub fn new(title: u32) -> Self {
+        Tickets { title, live: Mutex::default() }
+    }
+
+    /// The title id of the game they are for.
+    pub fn title(&self) -> u32 {
+        self.title
+    }
+
     pub fn issue(&self, player: Player) -> Option<[u8; SIZE]> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let mut t = [0u8; SIZE];
         t[..4].copy_from_slice(&MAGIC);
         t[4] = 1;
-        t[5..9].copy_from_slice(&TITLE.to_le_bytes());
+        t[5..9].copy_from_slice(&self.title.to_le_bytes());
         t[13..17].copy_from_slice(&(now as u32).to_le_bytes());
         // The player's id. Sources disagree on which of the two fields the game reads it from, so both hold it.
         t[17..25].copy_from_slice(&player.id.to_le_bytes());
@@ -51,7 +65,7 @@ impl Tickets {
         let secret: [u8; 64] = std::array::from_fn(|_| rand::random());
         t[33..97].copy_from_slice(&secret);
         t[97..121].copy_from_slice(&secret[..24]);
-        let mut live = self.0.lock().unwrap();
+        let mut live = self.live.lock().unwrap();
         live.retain(|_, l| l.until > Instant::now());
         if live.len() >= MAX_LIVE {
             return None;
@@ -62,11 +76,11 @@ impl Tickets {
 
     /// An account that may no longer play: its tickets, and its guests', end.
     pub fn revoke(&self, account: u64) {
-        self.0.lock().unwrap().retain(|_, l| l.player.id & !7 != account);
+        self.live.lock().unwrap().retain(|_, l| l.player.account != account);
     }
 
     pub fn find(&self, t: &[u8; SIZE]) -> Option<Player> {
-        let live = self.0.lock().unwrap();
+        let live = self.live.lock().unwrap();
         let l = live.get(&key(t))?;
         (l.until > Instant::now() && crate::channel::same(&l.ticket, t)).then(|| l.player.clone())
     }
@@ -91,8 +105,8 @@ mod tests {
 
     #[test]
     fn located_at_any_bit() {
-        let tickets = Tickets::default();
-        let p = Player { uid: String::new(), id: 42, name: "A".into() };
+        let tickets = Tickets::new(4242);
+        let p = Player { uid: String::new(), id: 42, account: 40, name: "A".into() };
         let t = tickets.issue(p.clone()).unwrap();
         for shift in 0..8 {
             let mut b = vec![0u8; 9 + SIZE + 1];
@@ -108,5 +122,10 @@ mod tests {
         forged[100] ^= 1;
         assert_eq!(tickets.find(&forged), None);
         assert_eq!(locate(&[0; 20]), None);
+        assert_eq!(u32::from_le_bytes(t[5..9].try_into().unwrap()), 4242);
+        tickets.revoke(42);
+        assert!(tickets.find(&t).is_some());
+        tickets.revoke(40);
+        assert_eq!(tickets.find(&t), None, "a guest goes with the account");
     }
 }

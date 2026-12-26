@@ -24,6 +24,7 @@ fn get(b: &[u8]) -> Option<SocketAddrV4> {
 
 /// What starts a packet to be relayed. This is no part of the protocol: a mod wraps its game's packets so, four bytes of its own choice,
 /// then the receiver's address (IPv4, then the port, low byte first), then the packet. The receiver's mod gets it with the sender's address there.
+/// Begin it with a letter: the protocol's own packets begin with 10, 20 and 30.
 pub type Mark = [u8; 4];
 /// A relayed packet's header, and the largest packet passed on.
 const HEAD: usize = 10;

@@ -43,26 +43,31 @@ pub struct Caller {
 }
 
 /// What one title asks for that isn't the protocol's: its leaderboards, its files, the attributes of its games. Nothing here may block for
-/// long, and none of it is called with the lobby's own state locked.
-pub trait Game: Send + Sync + 'static {
-    /// A player's connection was let in.
-    fn joined(&self, _who: Caller, _player: &Player) {}
+/// long. The lobby's own state isn't locked meanwhile: ask it who is here, or [`push`](Lobby::push) something to another player.
+pub trait Game: Sized + Send + Sync + 'static {
+    /// A player's connection was let in. They are online right after this.
+    fn joined(&self, _lobby: &Lobby<Self>, _who: Caller, _player: &Player) {}
 
-    /// It ended.
-    fn left(&self, _who: Caller) {}
+    /// It ended, and they are no longer online with it.
+    fn left(&self, _lobby: &Lobby<Self>, _who: Caller) {}
 
     /// The answer to a remote task, made with [`wire::rows`], [`wire::empty`] or [`wire::fail`], and what the log says of it. Asked before the
     /// lobby's own. None: the lobby answers, and what it doesn't know gets an empty answer, as a task without any ends the whole session.
-    fn task(&self, who: Caller, player: &Player, service: u8, task: u8, args: &mut Reader) -> Option<(Vec<u8>, String)>;
+    fn task(&self, lobby: &Lobby<Self>, who: Caller, player: &Player, service: u8, task: u8, args: &mut Reader) -> Option<(Vec<u8>, String)>;
 }
 
 /// Somebody who is online.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Here {
+    pub conn: u64,
+    pub ip: IpAddr,
     pub player: Player,
     /// What their game last said of itself, as it packs it.
     pub presence: Option<Vec<u8>>,
 }
+
+/// The next connection's number: one of its own for each in this program, whichever lobby it is in. Games only get it back.
+static NEXT: AtomicU64 = AtomicU64::new(0xD300_0000_0000);
 
 /// What waits to be written to a player.
 enum Out {
@@ -97,13 +102,12 @@ pub struct Lobby<G> {
     pub tickets: Tickets,
     pub game: G,
     state: Mutex<State>,
-    connections: AtomicU64,
     pub flood: Flood,
 }
 
 impl<G: Game> Lobby<G> {
     pub fn new(title: u32, game: G, flood: Mode) -> Self {
-        Lobby { tickets: Tickets::new(title), game, state: Mutex::default(), connections: AtomicU64::default(), flood: Flood::new(flood) }
+        Lobby { tickets: Tickets::new(title), game, state: Mutex::default(), flood: Flood::new(flood) }
     }
 
     /// Counts one request of a signed-in player. Err: it is refused, for this reason, and true if the player was kicked.
@@ -146,12 +150,21 @@ impl<G: Game> Lobby<G> {
     /// Everybody online, once for each connection.
     pub fn here(&self) -> Vec<Here> {
         let s = self.state.lock().unwrap();
-        s.online.values().map(|o| Here { player: o.player.clone(), presence: s.presence.get(&o.player.id).map(|p| p.data.clone()) }).collect()
+        let here = |(conn, o): (&u64, &Online)| {
+            let presence = s.presence.get(&o.player.id).map(|p| p.data.clone());
+            Here { conn: *conn, ip: o.ip, player: o.player.clone(), presence }
+        };
+        s.online.iter().map(here).collect()
     }
 
     /// The accounts connected now.
     pub fn accounts(&self) -> HashSet<u64> {
         self.state.lock().unwrap().online.values().map(|o| o.player.account).collect()
+    }
+
+    /// Sends a player what their game didn't ask for: a push begins with its number (u32), and the rest depends on that. Whether they are here.
+    pub fn push(&self, to: u64, message: &Writer) -> bool {
+        push(&self.state.lock().unwrap(), to, message)
     }
 
     /// Ends an account's connections and tickets.
@@ -166,10 +179,10 @@ impl<G: Game> Lobby<G> {
         if let Err(why) = self.count_address(Who::Address(ip), ip, Kind::Connect) {
             return log!("lobby: refused: {why}");
         }
-        let conn = 0xD300_0000_0000 + self.connections.fetch_add(1, Ordering::Relaxed);
+        let conn = NEXT.fetch_add(1, Ordering::Relaxed);
         let _ = stream.set_nodelay(true);
         let (mut rd, mut wr) = stream.into_split();
-        let (d, player) = match timeout(HANDSHAKE, self.handshake(&mut rd, &mut wr, conn)).await {
+        let (d, player, ticket) = match timeout(HANDSHAKE, self.handshake(&mut rd, &mut wr, conn)).await {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => return log!("lobby: refused: {e}"),
             Err(_) => return log!("lobby: refused: no handshake in time"),
@@ -177,10 +190,14 @@ impl<G: Game> Lobby<G> {
         let name = player.name.clone();
         log!("lobby: {name} connected");
         let who = Caller { conn, id: player.id };
-        self.game.joined(who, &player);
+        self.game.joined(&self, who, &player);
 
         let (out, queue) = mpsc::channel(256);
         self.state.lock().unwrap().online.insert(conn, Online { player: player.clone(), ip, out: out.clone() });
+        // (put out since the handshake: not among the connections that ended then)
+        if self.tickets.find(&ticket).is_none() {
+            let _ = out.try_send(Out::End);
+        }
         let writer = tokio::spawn(write_loop(wr, d.from_server.clone(), queue));
         let why = tokio::select! {
             why = self.read_loop(&mut rd, &d.from_client, who, &player, ip, &out) => why,
@@ -194,7 +211,7 @@ impl<G: Game> Lobby<G> {
             s.presence.remove(&player.id);
         }
         drop(s);
-        self.game.left(who);
+        self.game.left(&self, who);
         log!("lobby: {name} left: {why}");
     }
 
@@ -203,7 +220,7 @@ impl<G: Game> Lobby<G> {
         rd: &mut (impl AsyncReadExt + Unpin),
         wr: &mut (impl AsyncWriteExt + Unpin),
         conn: u64,
-    ) -> Result<(Derived, Player), String> {
+    ) -> Result<(Derived, Player, [u8; ticket::SIZE]), String> {
         let io = |e: std::io::Error| e.to_string();
         // Hello: u32 200, 200, 210, 220, the largest frame, then 8 random bytes
         let mut hello = [0u8; 28];
@@ -233,14 +250,14 @@ impl<G: Game> Lobby<G> {
             transcript.extend(&greeting);
             transcript.extend(message);
             let d = channel::derive(&transcript, ticket::lobby_key(&t));
-            channel::same(&d.tag, tag).then_some((d, player))
+            channel::same(&d.tag, tag).then_some((d, player, t))
         });
-        let Some((d, player)) = proven else {
+        let Some((d, player, t)) = proven else {
             let _ = wr.write_all(&channel::frame(channel::MSG_AUTH_FAIL, &1u32.to_le_bytes())).await;
             return Err("no valid ticket".into());
         };
         wr.write_all(&channel::frame(channel::MSG_AUTH_OK, &d.check)).await.map_err(io)?;
-        Ok((d, player))
+        Ok((d, player, t))
     }
 
     async fn read_loop(
@@ -312,9 +329,9 @@ impl<G: Game> Lobby<G> {
 
     /// Every task gets an answer: one left open ends the game's whole session.
     fn task(&self, who: Caller, player: &Player, service: u8, task: u8, args: &[u8]) -> Vec<u8> {
-        let own = self.game.task(who, player, service, task, &mut Reader::new(args));
+        let own = self.game.task(self, who, player, service, task, &mut Reader::new(args));
         let (reply, note) = own.unwrap_or_else(|| self.answer(who, player, service, task, args));
-        log!("lobby: {}: task {task}/{service}: {note}", player.name);
+        log!("lobby: {}: task {service}/{task}: {note}", player.name);
         reply
     }
 
@@ -385,6 +402,10 @@ impl<G: Game> Lobby<G> {
     }
 }
 
+fn push(s: &State, to: u64, message: &Writer) -> bool {
+    s.online.values().any(|o| o.player.id == to && o.out.try_send(Out::Sealed(channel::INNER_PUSH, message.0.clone())).is_ok())
+}
+
 /// Party invites, join requests and their answers.
 fn send_message(s: &State, from: &Player, r: &mut Reader) -> (Vec<u8>, String) {
     let (Some(to), Some(data)) = (r.u64(), r.blob()) else { return (wire::fail(), "message: unreadable".into()) };
@@ -393,8 +414,7 @@ fn send_message(s: &State, from: &Player, r: &mut Reader) -> (Vec<u8>, String) {
     }
     let mut w = Writer::default();
     w.u32(PUSH_MESSAGE).u64(from.id).string(&from.name).blob(&data);
-    let sent = to != from.id
-        && s.online.values().any(|o| o.player.id == to && o.out.try_send(Out::Sealed(channel::INNER_PUSH, w.0.clone())).is_ok());
+    let sent = to != from.id && push(s, to, &w);
     (wire::empty(14), format!("message of {} bytes, delivered: {sent}", data.len()))
 }
 
@@ -456,13 +476,13 @@ mod tests {
     struct Example(Mutex<Vec<String>>);
 
     impl Game for Example {
-        fn joined(&self, who: Caller, player: &Player) {
+        fn joined(&self, _: &Lobby<Self>, who: Caller, player: &Player) {
             self.0.lock().unwrap().push(format!("{} in {}", player.name, who.id));
         }
-        fn left(&self, who: Caller) {
+        fn left(&self, _: &Lobby<Self>, who: Caller) {
             self.0.lock().unwrap().push(format!("{} out", who.id));
         }
-        fn task(&self, _: Caller, _: &Player, service: u8, task: u8, args: &mut Reader) -> Option<(Vec<u8>, String)> {
+        fn task(&self, lobby: &Lobby<Self>, who: Caller, _: &Player, service: u8, task: u8, args: &mut Reader) -> Option<(Vec<u8>, String)> {
             match (service, task) {
                 (50, 1) => {
                     let mut w = Writer::default();
@@ -470,6 +490,7 @@ mod tests {
                     Some((wire::rows(task, 1, &w), "one more".into()))
                 }
                 (12, 9) => Some((wire::fail(), "no names here".into())),
+                (50, 2) => Some((wire::fail(), format!("told: {}", lobby.push(who.id, Writer::default().u32(77))))),
                 _ => None,
             }
         }
@@ -549,6 +570,12 @@ mod tests {
                 (ok, Some(7), none, None),
                 (ok, Some(3), none, None),
             ]);
+            // The game pushes something to a player while it answers.
+            c.write_all(&channel::seal(&d.from_client, 50, channel::INNER_TASK, &[50, wire::T_U8, 2])).await.unwrap();
+            let (kind, p) = channel::open(&d.from_server, &read_frame(&mut c).await.unwrap().unwrap()).unwrap();
+            assert_eq!((kind, Reader::new(&p).u32()), (channel::INNER_PUSH, Some(77)));
+            let (kind, _) = channel::open(&d.from_server, &read_frame(&mut c).await.unwrap().unwrap()).unwrap();
+            assert!(kind == channel::INNER_REPLY && !lobby.push(6, &Writer::default()));
             assert!(lobby.present(5) && lobby.here()[0].presence.as_deref() == Some(b"here"));
             // A burst over the budget: each task still gets an answer, the ones too many a refusal.
             for i in 0..400 {
@@ -560,7 +587,7 @@ mod tests {
                 let mut r = Reader::new(&p);
                 refused += (r.u64().is_some() && r.u32() == Some(1)) as usize;
             }
-            assert!((50..=106).contains(&refused), "{refused}");
+            assert!((50..=107).contains(&refused), "{refused}");
             lobby.expel(5);
             assert!(lobby.tickets.find(&t).is_some(), "that is no account");
             lobby.expel(4);
